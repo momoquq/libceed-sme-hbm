@@ -1,0 +1,38 @@
+[package]
+authors = [
+    "Jed Brown <jed@jedbrown.org>",
+    "Yohann Dudouit <dudouit1@llnl.gov>",
+    "Jeremy L Thompson <jeremy@jeremylt.org>",
+]
+name = "libceed"
+version = "1.0.0"
+edition = "2018"
+rust-version = "1.56"
+license = "BSD-2-Clause"
+repository = "https://github.com/CEED/libCEED"
+documentation = "https://docs.rs/libceed"
+description = """
+High-level interface for libCEED - the efficient high-order discretization library developed by the ECP co-design center CEED.
+"""
+keywords = ["libceed", "exascale", "high-order"]
+categories = ["science"]
+
+[dependencies]
+libceed-sys = { version = "1.0.0", path = "../libceed-sys", default-features = false}
+katexit = { version = "0.1.1", optional = true }
+
+[dev-dependencies]
+version-sync = "0.9.2"
+
+[features]
+shared = ["libceed-sys/shared"]
+system = ["libceed-sys/system"]
+
+[package.metadata.docs.rs]
+features = ["katexit"]
+
+[package.metadata.release]
+pre-release-replacements = [
+  { file = "README.md", search = "libceed = \"[0-9.]*\"", replace = "libceed = \"{{version}}\"" },
+  { file = "../../README.md", search = "libceed = \"[0-9.]*\"", replace = "libceed = \"{{version}}\"" },
+]

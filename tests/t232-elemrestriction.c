@@ -1,0 +1,79 @@
+/// @file
+/// Test creation, use, and destruction of an element restriction at points
+/// \test Test creation, use, and destruction of an element restriction at points
+#include <ceed.h>
+#include <ceed/backend.h>
+#include <stdio.h>
+
+int main(int argc, char **argv) {
+  Ceed                ceed;
+  CeedInt             num_elem = 3, num_points = num_elem * 2;
+  CeedInt             ind[(num_elem + 1) + num_points];
+  CeedVector          x, y;
+  CeedElemRestriction elem_restriction;
+
+  CeedInit(argv[1], &ceed);
+
+  {
+    CeedInt offset      = num_elem + 1;
+    CeedInt point_index = num_elem;
+
+    for (CeedInt i = 0; i < num_elem; i++) {
+      CeedInt num_points_in_elem = (i + 1) % num_elem + 1;
+
+      ind[i] = offset;
+      for (CeedInt j = 0; j < num_points_in_elem; j++) {
+        ind[offset + j] = point_index;
+        point_index     = (point_index + 1) % num_points;
+      }
+      offset += num_points_in_elem;
+    }
+    ind[num_elem] = offset;
+  }
+  CeedElemRestrictionCreateAtPoints(ceed, num_elem, num_points, 1, num_points, CEED_MEM_HOST, CEED_USE_POINTER, ind, &elem_restriction);
+
+  CeedElemRestrictionCreateVector(elem_restriction, &x, &y);
+  CeedVectorSetValue(y, 0.0);
+  {
+    CeedInt    point_index = num_elem;
+    CeedScalar array[num_points];
+
+    for (CeedInt i = 0; i < num_elem; i++) {
+      CeedInt num_points_in_elem = (i + 1) % num_elem + 1;
+
+      for (CeedInt j = 0; j < num_points_in_elem; j++) {
+        array[point_index] = i;
+        point_index        = (point_index + 1) % num_points;
+      }
+    }
+    CeedVectorSetArray(x, CEED_MEM_HOST, CEED_COPY_VALUES, array);
+  }
+
+  CeedElemRestrictionApply(elem_restriction, CEED_NOTRANSPOSE, x, y, CEED_REQUEST_IMMEDIATE);
+  CeedElemRestrictionApply(elem_restriction, CEED_TRANSPOSE, y, x, CEED_REQUEST_IMMEDIATE);
+  {
+    CeedInt           point_index = num_elem;
+    const CeedScalar *read_array;
+
+    CeedVectorGetArrayRead(x, CEED_MEM_HOST, &read_array);
+    for (CeedInt i = 0; i < num_elem; i++) {
+      CeedInt num_points_in_elem = (i + 1) % num_elem + 1;
+
+      for (CeedInt j = 0; j < num_points_in_elem; j++) {
+        if (read_array[point_index] != 2 * i) {
+          // LCOV_EXCL_START
+          printf("Error in restricted array x[%" CeedInt_FMT "] = %f != %f\n", point_index, read_array[point_index], 2.0 * i);
+          // LCOV_EXCL_STOP
+        }
+        point_index = (point_index + 1) % num_points;
+      }
+    }
+    CeedVectorRestoreArrayRead(x, &read_array);
+  }
+
+  CeedVectorDestroy(&x);
+  CeedVectorDestroy(&y);
+  CeedElemRestrictionDestroy(&elem_restriction);
+  CeedDestroy(&ceed);
+  return 0;
+}
