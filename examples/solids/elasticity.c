@@ -48,8 +48,8 @@ int main(int argc, char **argv) {
   Units            units;              // Contains units scaling
   // PETSc objects
   PetscLogStage stage_dm_setup, stage_libceed_setup, stage_snes_setup, stage_snes_solve;
-  DM            dm_orig;                   // Distributed DM to clone
-  DM            dm_energy, dm_diagnostic;  // DMs for postprocessing
+  DM            dm_orig;                          // Distributed DM to clone
+  DM            dm_energy, dm_diagnostic = NULL;  // DMs for postprocessing
   DM           *level_dms;
   Vec           U, *U_g, *U_loc;     // U: solution, R: residual, F: forcing
   Vec           R, R_loc, F, F_loc;  // g: global, loc: local
@@ -158,11 +158,12 @@ int main(int argc, char **argv) {
   // -- Setup postprocessing DMs
   PetscCall(DMClone(dm_orig, &dm_energy));
   PetscCall(SetupDMByDegree(dm_energy, app_ctx, app_ctx->level_degrees[fine_level], PETSC_FALSE, num_comp_e));
-  PetscCall(DMClone(dm_orig, &dm_diagnostic));
-  PetscCall(SetupDMByDegree(dm_diagnostic, app_ctx, app_ctx->level_degrees[fine_level], PETSC_FALSE, num_comp_u + num_comp_d));
   PetscCall(DMSetVecType(dm_energy, vectype));
-  PetscCall(DMSetVecType(dm_diagnostic, vectype));
-  {
+  // Diagnostic fields are only used for visualization.
+  if (app_ctx->view_soln || app_ctx->view_final_soln) {
+    PetscCall(DMClone(dm_orig, &dm_diagnostic));
+    PetscCall(SetupDMByDegree(dm_diagnostic, app_ctx, app_ctx->level_degrees[fine_level], PETSC_FALSE, num_comp_u + num_comp_d));
+    PetscCall(DMSetVecType(dm_diagnostic, vectype));
     // -- Label field components for viewing
     // Empty name for conserved field (because there is only one field)
     PetscSection section;
