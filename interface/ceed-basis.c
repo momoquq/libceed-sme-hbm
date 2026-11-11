@@ -2720,7 +2720,7 @@ int CeedBasisGetSymmetryTypeCollocatedGrad1D(CeedBasis basis, CeedSymmetryType *
     CeedCall(CeedBasisGetCollocatedGrad1D(basis, &collo_grad_1d));
     CeedCall(CeedBasisDetectSymmetry(basis->Q_1d, basis->Q_1d, basis->collo_grad_1d, &basis->collo_grad_1d_symmetry_type));
   }
-  *symmetry_type = basis->grad_1d_symmetry_type;
+  *symmetry_type = basis->collo_grad_1d_symmetry_type;
   return CEED_ERROR_SUCCESS;
 }
 
@@ -2800,7 +2800,7 @@ int CeedBasisGetEvenOddDecompositionCollocatedGrad1D(CeedBasis basis, const Ceed
     const CeedScalar *collo_grad_1d;
 
     CeedCall(CeedBasisGetCollocatedGrad1D(basis, &collo_grad_1d));
-    CeedCall(CeedComputeEvenOddDecomposition(basis->Q_1d, basis->P_1d, basis->collo_grad_1d, &basis->collo_grad_1d_symmetry_type,
+    CeedCall(CeedComputeEvenOddDecomposition(basis->Q_1d, basis->Q_1d, basis->collo_grad_1d, &basis->collo_grad_1d_symmetry_type,
                                              &basis->collo_grad_1d_even, &basis->collo_grad_1d_odd));
   }
   *collo_grad_1d_even = basis->collo_grad_1d_even;

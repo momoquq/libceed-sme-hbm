@@ -81,7 +81,12 @@ static int CeedBasisApplyCore_Ref(CeedBasis basis, bool apply_add, CeedInt num_e
       // Interpolate to/from quadrature points
       case CEED_EVAL_INTERP: {
         if (is_collocated) {
-          memcpy(v, u, num_elem * num_comp * num_nodes * sizeof(u[0]));
+          if (apply_add) {
+            const CeedSize length = (CeedSize)num_elem * num_comp * num_nodes;
+            for (CeedSize i = 0; i < length; i++) v[i] += u[i];
+          } else {
+            memcpy(v, u, num_elem * num_comp * num_nodes * sizeof(u[0]));
+          }
         } else {
           CeedInt P = P_1d, Q = Q_1d;
 
@@ -158,9 +163,9 @@ static int CeedBasisApplyCore_Ref(CeedBasis basis, bool apply_add, CeedInt num_e
 
             if (use_even_odd) {
               CeedCallBackend(CeedTensorContractApplyEvenOdd(contract, pre, P, post, Q, grad_1d_even, grad_1d_odd, grad_1d_symmetry, t_mode,
-                                                             add && (d > 0), in, out));
+                                                             apply_add || (add && (d > 0)), in, out));
             } else {
-              CeedCallBackend(CeedTensorContractApply(contract, pre, P, post, Q, grad_1d, t_mode, add && (d > 0), in, out));
+              CeedCallBackend(CeedTensorContractApply(contract, pre, P, post, Q, grad_1d, t_mode, apply_add || (add && (d > 0)), in, out));
             }
             pre /= P;
             post *= Q;
