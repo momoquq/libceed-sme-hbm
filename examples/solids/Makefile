@@ -56,6 +56,13 @@ all: elasticity
 elasticity: $(src.o) | $(PETSC_PC_PATH) $(CEED_PC_PATH)
 	$(call quiet,LINK.o) $(CEED_LDFLAGS) $^ $(LOADLIBES) $(LDLIBS) -o $@
 
+.PHONY: check-fe-qorder
+check-fe-qorder: $(OBJDIR)/test-fe-qorder
+	./$<
+
+$(OBJDIR)/test-fe-qorder: ../../tests/solids-fe-qorder.c $(OBJDIR)/src/setup-dm.o $(OBJDIR)/src/boundary.o | $(PETSC_PC_PATH) $(CEED_PC_PATH)
+	$(call quiet,LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@
+
 .SECONDEXPANSION: # to expand $$(@D)/.DIR
 %/.DIR :
 	@mkdir -p $(@D)

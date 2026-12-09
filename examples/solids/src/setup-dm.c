@@ -76,7 +76,7 @@ PetscErrorCode SetupDMByDegree(DM dm, AppCtx app_ctx, PetscInt order, PetscBool 
   // Setup DM
   PetscCall(DMGetDimension(dm, &dim));
   PetscCall(PetscObjectGetComm((PetscObject)dm, &comm));
-  PetscCall(PetscFECreateLagrange(comm, dim, num_comp_u, PETSC_FALSE, order, order, &fe));
+  PetscCall(PetscFECreateLagrange(comm, dim, num_comp_u, PETSC_FALSE, order, 0, &fe));
   PetscCall(DMSetFromOptions(dm));
   PetscCall(DMAddField(dm, NULL, (PetscObject)fe));
   PetscCall(DMCreateDS(dm));
