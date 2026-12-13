@@ -93,7 +93,7 @@ PetscErrorCode FormJacobian(SNES snes, Vec U, Mat J, Mat J_pre, void *ctx) {
   CeedOperatorLinearAssemble(form_jacob_ctx->op_coarse, form_jacob_ctx->coo_values);
   const CeedScalar *values;
   CeedVectorGetArrayRead(form_jacob_ctx->coo_values, CEED_MEM_HOST, &values);
-  PetscCall(MatSetValuesCOO(form_jacob_ctx->jacob_mat_coarse, values, ADD_VALUES));
+  PetscCall(MatSetValuesCOO(form_jacob_ctx->jacob_mat_coarse, values, INSERT_VALUES));
   CeedVectorRestoreArrayRead(form_jacob_ctx->coo_values, &values);
 
   // J_pre might be AIJ (e.g., when using coloring), so we need to assemble it

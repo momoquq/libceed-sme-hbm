@@ -63,6 +63,13 @@ check-fe-qorder: $(OBJDIR)/test-fe-qorder
 $(OBJDIR)/test-fe-qorder: ../../tests/solids-fe-qorder.c $(OBJDIR)/src/setup-dm.o $(OBJDIR)/src/boundary.o | $(PETSC_PC_PATH) $(CEED_PC_PATH)
 	$(call quiet,LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@
 
+.PHONY: check-coarse-coo
+check-coarse-coo: $(OBJDIR)/test-coarse-coo
+	./$<
+
+$(OBJDIR)/test-coarse-coo: ../../tests/solids-coarse-coo.c $(OBJDIR)/src/misc.o | $(PETSC_PC_PATH) $(CEED_PC_PATH)
+	$(call quiet,LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@
+
 .SECONDEXPANSION: # to expand $$(@D)/.DIR
 %/.DIR :
 	@mkdir -p $(@D)
