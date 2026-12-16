@@ -23,6 +23,7 @@
 //     multigrid -problem bp6 -ceed /gpu/cuda
 //
 //TESTARGS(name="BP3, hex elements") -ceed {ceed_resource} -test -problem bp3 -degree 3
+//TESTARGS(name="BP3, logarithmic coarsening") -ceed {ceed_resource} -test -problem bp3 -degree 5 -coarsen logarithmic -cells 2,2,2
 //TESTARGS(name="BP3, tet elements") -ceed {ceed_resource} -test -problem bp3 -degree 3 -simplex
 
 /// @file
@@ -192,7 +193,8 @@ int main(int argc, char **argv) {
     PetscCall(DMSetVecType(dm[i], vec_type));
     PetscInt dim;
     PetscCall(DMGetDimension(dm[i], &dim));
-    PetscCall(SetupDMByDegree(dm[i], level_degrees[fine_level], q_extra, num_comp_u, dim, bp_options[bp_choice].enforce_bc));
+    // Coarsen the field space while retaining the fine operator's quadrature and geometry data.
+    PetscCall(SetupDMByDegree(dm[i], level_degrees[i], q_extra + degree - level_degrees[i], num_comp_u, dim, bp_options[bp_choice].enforce_bc));
 
     // Create vectors
     PetscCall(DMCreateGlobalVector(dm[i], &X[i]));
@@ -269,8 +271,16 @@ int main(int argc, char **argv) {
                             i, (i ? "fine" : "coarse"), level_degrees[i] + 1, g_size[i] / num_comp_u, l_size[i] / num_comp_u));
     }
     PetscCall(PetscMalloc1(1, &ceed_data[i]));
-    PetscCall(SetupLibceedByDegree(dm[i], ceed, level_degrees[i], dim, q_extra, dim, num_comp_u, g_size[i], xl_size[i], bp_options[bp_choice],
-                                   ceed_data[i], i == fine_level, i == fine_level, rhs_ceed, &target));
+    PetscCall(SetupLibceedByDegree(dm[i], ceed, level_degrees[i], dim, q_extra + degree - level_degrees[i], dim, num_comp_u, g_size[i], xl_size[i],
+                                   bp_options[bp_choice], ceed_data[i], i == fine_level, i == fine_level, rhs_ceed, &target));
+    if (test_mode && elem_topo == CEED_TOPOLOGY_HEX) {
+      CeedInt P, Q;
+
+      PetscCall(CeedBasisGetNumNodes1D(ceed_data[i]->basis_u, &P));
+      PetscCall(CeedBasisGetNumQuadraturePoints1D(ceed_data[i]->basis_u, &Q));
+      PetscCheck(P == level_degrees[i] + 1 && Q == degree + 1 + q_extra, comm, PETSC_ERR_PLIB,
+                 "Unexpected basis on level %" PetscInt_FMT ": P=%" CeedInt_FMT ", Q=%" CeedInt_FMT, i, P, Q);
+    }
   }
 
   // Gather RHS
