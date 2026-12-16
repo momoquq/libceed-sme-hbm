@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
   KSP           ksp;
   PC            pc;
   Mat          *mat_O, *mat_pr, mat_coarse;
-  Vec          *X, *X_loc, *mult, rhs, rhs_loc;
+  Vec                  *X, *X_loc, rhs, rhs_loc;
   PetscMemType  mem_type;
   OperatorApplyContext *op_apply_ctx, op_error_ctx;
   ProlongRestrContext  *pr_restr_ctx;
@@ -170,7 +170,6 @@ int main(int argc, char **argv) {
   PetscCall(PetscMalloc1(num_levels, &dm));
   PetscCall(PetscMalloc1(num_levels, &X));
   PetscCall(PetscMalloc1(num_levels, &X_loc));
-  PetscCall(PetscMalloc1(num_levels, &mult));
   PetscCall(PetscMalloc1(num_levels, &op_apply_ctx));
   PetscCall(PetscMalloc1(num_levels, &pr_restr_ctx));
   PetscCall(PetscMalloc1(num_levels, &mat_O));
@@ -294,57 +293,21 @@ int main(int argc, char **argv) {
   CeedOperatorSetField(op_error, "qdata", ceed_data[fine_level]->elem_restr_qd_i, CEED_BASIS_NONE, ceed_data[fine_level]->q_data);
   CeedOperatorSetField(op_error, "error", ceed_data[fine_level]->elem_restr_u, ceed_data[fine_level]->basis_u, CEED_VECTOR_ACTIVE);
 
-  // Calculate multiplicity
-  for (PetscInt i = 0; i < num_levels; i++) {
-    PetscMemType mem_type;
-
-    // CEED vector
-    PetscCall(VecZeroEntries(X_loc[i]));
-    PetscCall(VecP2C(X_loc[i], &mem_type, ceed_data[i]->x_ceed));
-
-    // Multiplicity
-    CeedElemRestrictionGetMultiplicity(ceed_data[i]->elem_restr_u, ceed_data[i]->x_ceed);
-    CeedVectorSyncArray(ceed_data[i]->x_ceed, CEED_MEM_HOST);
-
-    // Restore vector
-    PetscCall(VecC2P(ceed_data[i]->x_ceed, mem_type, X_loc[i]));
-
-    // Creat mult vector
-    PetscCall(VecDuplicate(X_loc[i], &mult[i]));
-
-    // Local-to-global
-    PetscCall(VecZeroEntries(X[i]));
-    PetscCall(DMLocalToGlobal(dm[i], X_loc[i], ADD_VALUES, X[i]));
-    PetscCall(VecZeroEntries(X_loc[i]));
-
-    // Global-to-local
-    PetscCall(DMGlobalToLocal(dm[i], X[i], INSERT_VALUES, mult[i]));
-    PetscCall(VecZeroEntries(X[i]));
-
-    // Multiplicity scaling
-    PetscCall(VecReciprocal(mult[i]));
+  // Build coarse operators from the fine level down, using the solution vectors as setup scratch.
+  for (PetscInt i = fine_level; i > 0; i--) {
+    PetscCall(CeedLevelTransferSetup(dm[i], ceed_data[i - 1], ceed_data[i], X[i], X_loc[i]));
   }
 
   // Set up Mat
   for (PetscInt i = fine_level; i >= 0; i--) {
-    // Set up apply operator context
+    // Global-to-local insertion leaves homogeneous Dirichlet entries untouched.
+    PetscCall(VecZeroEntries(X_loc[i]));
     PetscCall(SetupApplyOperatorCtx(comm, dm[i], ceed, ceed_data[i], X_loc[i], op_apply_ctx[i]));
+  }
 
-    if (i > 0) {
-      // Prolongation/Restriction Operator
-      PetscCall(CeedLevelTransferSetup(dm[i - 1], ceed, i, num_comp_u, ceed_data, bp_options[bp_choice], mult[i]));
-      pr_restr_ctx[i]->comm        = comm;
-      pr_restr_ctx[i]->dmf         = dm[i];
-      pr_restr_ctx[i]->dmc         = dm[i - 1];
-      pr_restr_ctx[i]->loc_vec_c   = X_loc[i - 1];
-      pr_restr_ctx[i]->loc_vec_f   = op_apply_ctx[i]->Y_loc;
-      pr_restr_ctx[i]->mult_vec    = mult[i];
-      pr_restr_ctx[i]->ceed_vec_c  = ceed_data[i - 1]->x_ceed;
-      pr_restr_ctx[i]->ceed_vec_f  = ceed_data[i]->y_ceed;
-      pr_restr_ctx[i]->op_prolong  = ceed_data[i]->op_prolong;
-      pr_restr_ctx[i]->op_restrict = ceed_data[i]->op_restrict;
-      pr_restr_ctx[i]->ceed        = ceed;
-    }
+  // Bind transfers after the workspaces on both levels are available.
+  for (PetscInt i = fine_level; i > 0; i--) {
+    PetscCall(SetupProlongRestrCtx(op_apply_ctx[i - 1], op_apply_ctx[i], ceed_data[i], pr_restr_ctx[i]));
   }
 
   // Assemble coarse grid Jacobian for AMG (or other sparse matrix) solve
@@ -540,7 +503,6 @@ int main(int argc, char **argv) {
   for (PetscInt i = 0; i < num_levels; i++) {
     PetscCall(VecDestroy(&X[i]));
     PetscCall(VecDestroy(&X_loc[i]));
-    PetscCall(VecDestroy(&mult[i]));
     PetscCall(VecDestroy(&op_apply_ctx[i]->Y_loc));
     PetscCall(MatDestroy(&mat_O[i]));
     PetscCall(PetscFree(op_apply_ctx[i]));
@@ -556,7 +518,6 @@ int main(int argc, char **argv) {
   PetscCall(PetscFree(X));
   PetscCall(PetscFree(X_loc));
   PetscCall(VecDestroy(&op_error_ctx->Y_loc));
-  PetscCall(PetscFree(mult));
   PetscCall(PetscFree(mat_O));
   PetscCall(PetscFree(mat_pr));
   PetscCall(PetscFree(ceed_data));

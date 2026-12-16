@@ -92,6 +92,15 @@ multigrid.o = $(multigrid.c:%.c=$(OBJDIR)/%.o)
 multigrid: $(multigrid.o) libutils.a | $(PETSC_PC_PATH) $(CEED_PC_PATH)
 	$(call quiet,LINK.o) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
+MPIEXEC ?= $(call pkgconf, --variable=mpiexec $(PETSc.pc))
+.PHONY: check-pmg-transfer
+check-pmg-transfer: $(OBJDIR)/test-pmg-transfer
+	./$< -petscpartitioner_type simple
+	$(MPIEXEC) -n 2 ./$< -petscpartitioner_type simple
+
+$(OBJDIR)/test-pmg-transfer: ../../tests/petsc-pmg-transfer.c libutils.a | $(PETSC_PC_PATH) $(CEED_PC_PATH)
+	$(call quiet,LINK.c) $^ $(LDLIBS) -o $@
+
 .SECONDEXPANSION: # to expand $$(@D)/.DIR
 %/.DIR :
 	@mkdir -p $(@D)

@@ -17,6 +17,7 @@
 PetscErrorCode SetupApplyOperatorCtx(MPI_Comm comm, DM dm, Ceed ceed, CeedData ceed_data, Vec X_loc, OperatorApplyContext op_apply_ctx);
 PetscErrorCode SetupErrorOperatorCtx(MPI_Comm comm, DM dm, Ceed ceed, CeedData ceed_data, Vec X_loc, CeedOperator op_error,
                                      OperatorApplyContext op_error_ctx);
+PetscErrorCode SetupProlongRestrCtx(OperatorApplyContext coarse, OperatorApplyContext fine, CeedData data, ProlongRestrContext ctx);
 PetscErrorCode MatGetDiag(Mat A, Vec D);
 PetscErrorCode ApplyLocal_Ceed(Vec X, Vec Y, OperatorApplyContext op_apply_ctx);
 PetscErrorCode MatMult_Ceed(Mat A, Vec X, Vec Y);

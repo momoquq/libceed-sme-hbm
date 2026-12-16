@@ -32,7 +32,7 @@ typedef struct ProlongRestrContext_ *ProlongRestrContext;
 struct ProlongRestrContext_ {
   MPI_Comm     comm;
   DM           dmc, dmf;
-  Vec          loc_vec_c, loc_vec_f, mult_vec;
+  Vec          loc_vec_c, loc_vec_f;
   CeedVector   ceed_vec_c, ceed_vec_f;
   CeedOperator op_prolong, op_restrict;
   Ceed         ceed;

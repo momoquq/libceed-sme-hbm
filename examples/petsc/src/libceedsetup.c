@@ -201,42 +201,23 @@ PetscErrorCode SetupLibceedByDegree(DM dm, Ceed ceed, CeedInt degree, CeedInt to
 // -----------------------------------------------------------------------------
 // Setup libCEED level transfer operator objects
 // -----------------------------------------------------------------------------
-PetscErrorCode CeedLevelTransferSetup(DM dm, Ceed ceed, CeedInt level, CeedInt num_comp_u, CeedData *data, BPData bp_data, Vec fine_mult) {
+PetscErrorCode CeedLevelTransferSetup(DM dm_fine, CeedData coarse, CeedData fine, Vec global, Vec local) {
+  PetscMemType mem_type;
+
   PetscFunctionBeginUser;
-  // Restriction - Fine to corse
-  CeedOperator op_restrict;
-  // Interpolation - Corse to fine
-  CeedOperator op_prolong;
-  // Coarse grid operator
-  CeedOperator op_apply;
-  // Basis
-  CeedBasis basis_u;
-  PetscCall(CreateBasisFromPlex(ceed, dm, 0, 0, 0, 0, bp_data, &basis_u));
-
-  // ---------------------------------------------------------------------------
-  // Coarse Grid, Prolongation, and Restriction Operators
-  // ---------------------------------------------------------------------------
-  // Create the Operators that compute the prolongation and
-  //   restriction between the p-multigrid levels and the coarse grid eval.
-  // ---------------------------------------------------------------------------
-  // Place in libCEED array
-  PetscMemType m_mem_type;
-  PetscCall(VecReadP2C(fine_mult, &m_mem_type, data[level]->x_ceed));
-
-  CeedOperatorMultigridLevelCreate(data[level]->op_apply, data[level]->x_ceed, data[level - 1]->elem_restr_u, basis_u, &op_apply, &op_prolong,
-                                   &op_restrict);
-
-  // Restore PETSc vector
-  PetscCall(VecReadC2P(data[level]->x_ceed, m_mem_type, fine_mult));
-  PetscCall(VecZeroEntries(fine_mult));
-  // -- Save libCEED data
-  data[level - 1]->op_apply = op_apply;
-  data[level]->op_prolong   = op_prolong;
-  data[level]->op_restrict  = op_restrict;
-
-  CeedBasisDestroy(&basis_u);
+  // libCEED accounts for element multiplicity within each rank. Supply only
+  // the number of rank-local copies of each free DoF, once for both transfers.
+  PetscCall(VecSet(local, 1.0));
+  PetscCall(VecZeroEntries(global));
+  PetscCall(DMLocalToGlobal(dm_fine, local, ADD_VALUES, global));
+  PetscCall(DMGlobalToLocal(dm_fine, global, INSERT_VALUES, local));
+  PetscCall(VecReadP2C(local, &mem_type, fine->x_ceed));
+  PetscCall(CeedOperatorMultigridLevelCreate(fine->op_apply, fine->x_ceed, coarse->elem_restr_u, coarse->basis_u, &coarse->op_apply,
+                                             &fine->op_prolong, &fine->op_restrict));
+  PetscCall(VecReadC2P(fine->x_ceed, mem_type, local));
+  PetscCall(VecZeroEntries(global));
   PetscFunctionReturn(PETSC_SUCCESS);
-};
+}
 
 PetscErrorCode SetupErrorOperator(DM dm, Ceed ceed, BPData bp_data, CeedInt topo_dim, PetscInt num_comp_x, PetscInt num_comp_u,
                                   CeedOperator *op_error) {

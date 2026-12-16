@@ -36,6 +36,25 @@ PetscErrorCode SetupErrorOperatorCtx(MPI_Comm comm, DM dm, Ceed ceed, CeedData c
 }
 
 // -----------------------------------------------------------------------------
+// Use output workspaces for both transfers. Restriction writes constrained
+// entries too, so it must never overwrite the coarse operator's local input.
+// -----------------------------------------------------------------------------
+PetscErrorCode SetupProlongRestrCtx(OperatorApplyContext coarse, OperatorApplyContext fine, CeedData data, ProlongRestrContext ctx) {
+  PetscFunctionBeginUser;
+  ctx->comm        = fine->comm;
+  ctx->dmf         = fine->dm;
+  ctx->dmc         = coarse->dm;
+  ctx->loc_vec_c   = coarse->Y_loc;
+  ctx->loc_vec_f   = fine->Y_loc;
+  ctx->ceed_vec_c  = coarse->y_ceed;
+  ctx->ceed_vec_f  = fine->y_ceed;
+  ctx->op_prolong  = data->op_prolong;
+  ctx->op_restrict = data->op_restrict;
+  ctx->ceed        = fine->ceed;
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// -----------------------------------------------------------------------------
 // This function returns the computed diagonal of the operator
 // -----------------------------------------------------------------------------
 PetscErrorCode MatGetDiag(Mat A, Vec D) {
@@ -126,9 +145,6 @@ PetscErrorCode MatMult_Prolong(Mat A, Vec X, Vec Y) {
   PetscCall(VecReadC2P(pr_restr_ctx->ceed_vec_c, c_mem_type, pr_restr_ctx->loc_vec_c));
   PetscCall(VecC2P(pr_restr_ctx->ceed_vec_f, f_mem_type, pr_restr_ctx->loc_vec_f));
 
-  // Multiplicity
-  PetscCall(VecPointwiseMult(pr_restr_ctx->loc_vec_f, pr_restr_ctx->loc_vec_f, pr_restr_ctx->mult_vec));
-
   // Local-to-global
   PetscCall(VecZeroEntries(Y));
   PetscCall(DMLocalToGlobal(pr_restr_ctx->dmf, pr_restr_ctx->loc_vec_f, ADD_VALUES, Y));
@@ -148,9 +164,6 @@ PetscErrorCode MatMult_Restrict(Mat A, Vec X, Vec Y) {
   // Global-to-local
   PetscCall(VecZeroEntries(pr_restr_ctx->loc_vec_f));
   PetscCall(DMGlobalToLocal(pr_restr_ctx->dmf, X, INSERT_VALUES, pr_restr_ctx->loc_vec_f));
-
-  // Multiplicity
-  PetscCall(VecPointwiseMult(pr_restr_ctx->loc_vec_f, pr_restr_ctx->loc_vec_f, pr_restr_ctx->mult_vec));
 
   // Setup libCEED vectors
   PetscCall(VecReadP2C(pr_restr_ctx->loc_vec_f, &f_mem_type, pr_restr_ctx->ceed_vec_f));
