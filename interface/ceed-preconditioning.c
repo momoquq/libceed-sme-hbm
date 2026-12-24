@@ -8,7 +8,11 @@
 #include <ceed-impl.h>
 #include <ceed.h>
 #include <ceed/backend.h>
+#if defined(__ARM_FEATURE_SVE)
+#include <arm_sve.h>
+#endif
 #include <assert.h>
+#include <fenv.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -201,6 +205,446 @@ static int CeedOperatorCreateFallback(CeedOperator op) {
   return CEED_ERROR_SUCCESS;
 }
 
+// An unordered pair of evaluation axes selects one Hadamard matrix per axis.
+// Offsets index complete QFunction slices, so no symmetry of the QFunction is assumed.
+typedef struct {
+  CeedInt  axis[3], first, second;
+  CeedSize start, count;
+  bool     fused_slices;
+} CeedDiagPair;
+
+typedef struct {
+  CeedInt      dim, p, q, nodes, qpts, pairs, a[3], c[3];
+  CeedDiagPair pair[10];
+  CeedSize    *offsets;
+  CeedScalar  *h[3], *work;
+  CeedSize     volume;
+  CeedInt      group[3][10], counts[3];
+  CeedScalar  *diag_d, *node_scale, *weights;
+} CeedDiagPlan;
+
+static bool CeedDiagSupportedModes(CeedInt count, const CeedEvalMode mode[]) {
+  for (CeedInt i = 0; i < count; i++) {
+    if (mode[i] != CEED_EVAL_INTERP && mode[i] != CEED_EVAL_GRAD) return false;
+  }
+  return true;
+}
+
+// Assembly data expands each GRAD field to dim consecutive entries.
+static CeedInt CeedDiagNextAxis(CeedEvalMode mode, CeedInt previous, CeedInt dim) {
+  return mode == CEED_EVAL_INTERP ? -1 : (previous + 1 == dim ? 0 : previous + 1);
+}
+
+static void CeedDiagBuildPairs(CeedDiagPlan *plan, CeedInt ni, const CeedEvalMode mi[], const CeedSize oi[], CeedInt no, const CeedEvalMode mo[],
+                               const CeedSize oo[], CeedSize outputs, CeedInt stride) {
+  CeedSize count[10] = {0}, next[10] = {0};
+  // The triangular index maps a pair and its transpose to the same slot.
+  for (CeedInt pass = 0; pass < 2; pass++) {
+    for (CeedInt i = 0, ai = -1; i < ni; i++) {
+      ai = CeedDiagNextAxis(mi[i], ai, plan->dim);
+      for (CeedInt j = 0, aj = -1; j < no; j++) {
+        aj               = CeedDiagNextAxis(mo[j], aj, plan->dim);
+        const CeedInt lo = CeedIntMin(ai, aj), hi = CeedIntMax(ai, aj);
+        const CeedInt slot = (hi + 1) * (hi + 2) / 2 + lo + 1;
+        if (pass == 0)
+          count[slot]++;
+        else
+          plan->offsets[next[slot]++] = (oi[i] * outputs + oo[j]) * stride;
+      }
+    }
+    if (pass == 0) {
+      CeedSize cursor = 0;
+      for (CeedInt lo = -1; lo < plan->dim; lo++) {
+        for (CeedInt hi = lo; hi < plan->dim; hi++) {
+          const CeedInt slot = (hi + 1) * (hi + 2) / 2 + lo + 1;
+          if (!count[slot]) continue;
+          CeedDiagPair *pair = &plan->pair[plan->pairs++];
+          *pair              = (CeedDiagPair){.first = lo, .second = hi, .start = cursor, .count = count[slot]};
+          for (CeedInt d = 0; d < plan->dim; d++) pair->axis[d] = (lo == d) + (hi == d);
+          next[slot] = cursor;
+          cursor += count[slot];
+        }
+      }
+    }
+  }
+}
+
+static const CeedScalar *CeedDiagGatherUnit(const CeedScalar *src, const CeedSize offsets[], CeedSize count, CeedInt qpts, CeedScalar *restrict sum) {
+  const CeedScalar *first = src + offsets[0], *second = src + offsets[1];
+  for (CeedInt q = 0; q < qpts; q++) sum[q] = first[q] + second[q];
+  for (CeedSize s = 2; s < count; s++) {
+    const CeedScalar *slice = src + offsets[s];
+    for (CeedInt q = 0; q < qpts; q++) sum[q] += slice[q];
+  }
+  return sum;
+}
+
+static const CeedScalar *CeedDiagGatherStrided(const CeedScalar *src, const CeedSize offsets[], CeedSize count, CeedInt qpts, CeedInt stride,
+                                               CeedScalar *restrict sum) {
+  const CeedScalar *first = src + offsets[0];
+  for (CeedInt q = 0; q < qpts; q++) sum[q] = first[(CeedSize)q * stride];
+  for (CeedSize s = 1; s < count; s++) {
+    const CeedScalar *slice = src + offsets[s];
+    for (CeedInt q = 0; q < qpts; q++) sum[q] += slice[(CeedSize)q * stride];
+  }
+  return sum;
+}
+
+// For the first axis the shared vector is a row of H and the outputs are
+// adjacent element rows. For later axes it is a row of u and the outputs
+// are adjacent columns of H. Either ordering gives four independent sums.
+#if defined(__ARM_FEATURE_SVE)
+#ifdef CEED_SCALAR_IS_FP64
+typedef svfloat64_t CeedDiagVec;
+#define CeedDiagZero svdup_n_f64
+#define CeedDiagWidth svcntd
+#define CeedDiagMask svwhilelt_b64
+#else
+typedef svfloat32_t CeedDiagVec;
+#define CeedDiagZero svdup_n_f32
+#define CeedDiagWidth svcntw
+#define CeedDiagMask svwhilelt_b32
+#endif
+static inline __attribute__((always_inline)) void CeedDiagFibers(CeedInt rows, CeedInt q, svbool_t mask, const CeedScalar *restrict weight,
+                                                                 CeedSize ws, bool columns, const CeedScalar *restrict u, CeedSize stride,
+                                                                 CeedScalar *restrict v, bool add) {
+  const CeedSize wr = columns ? 1 : q;
+  CeedDiagVec    a = CeedDiagZero(0), b = a, c = a, d = a;
+
+  for (CeedInt k = 0; k < q; k++) {
+    const CeedDiagVec x = svld1(mask, u + k * stride);
+    const CeedScalar *w = weight + k * ws;
+    if (rows == 4 && columns) {
+      // Replicate the four adjacent weights in each 128-bit segment.
+#ifdef CEED_SCALAR_IS_FP64
+      const CeedDiagVec lo = svld1rq(svptrue_b64(), w), hi = svld1rq(svptrue_b64(), w + 2);
+      c = svmla_lane(c, x, hi, 0);
+      d = svmla_lane(d, x, hi, 1);
+#else
+      const CeedDiagVec lo = svld1rq(svptrue_b32(), w);
+      c                    = svmla_lane(c, x, lo, 2);
+      d                    = svmla_lane(d, x, lo, 3);
+#endif
+      a = svmla_lane(a, x, lo, 0);
+      b = svmla_lane(b, x, lo, 1);
+    } else {
+      a = svmla_x(mask, a, x, w[0]);
+      if (rows == 4) {
+        b = svmla_x(mask, b, x, w[wr]);
+        c = svmla_x(mask, c, x, w[2 * wr]);
+        d = svmla_x(mask, d, x, w[3 * wr]);
+      }
+    }
+  }
+  if (add) {
+    a = svadd_x(mask, a, svld1(mask, v));
+    if (rows == 4) {
+      b = svadd_x(mask, b, svld1(mask, v + stride));
+      c = svadd_x(mask, c, svld1(mask, v + 2 * stride));
+      d = svadd_x(mask, d, svld1(mask, v + 3 * stride));
+    }
+  }
+  svst1(mask, v, a);
+  if (rows == 4) {
+    svst1(mask, v + stride, b);
+    svst1(mask, v + 2 * stride, c);
+    svst1(mask, v + 3 * stride, d);
+  }
+}
+#endif
+
+static inline
+    __attribute__((always_inline)) void CeedDiagPanel(CeedInt rows, CeedInt q, CeedSize fibers, const CeedScalar *restrict weight, CeedSize ws,
+                                                      bool columns, const CeedScalar *restrict u, CeedScalar *restrict v, bool add) {
+  const CeedSize wr = columns ? 1 : q;
+#if defined(__ARM_FEATURE_SVE)
+  for (CeedSize f = 0; f < fibers; f += CeedDiagWidth()) {
+    const svbool_t mask = CeedDiagMask((uint64_t)f, (uint64_t)fibers);
+    CeedSize       r    = 0;
+    for (; r + 4 <= rows; r += 4) CeedDiagFibers(4, q, mask, weight + r * wr, ws, columns, u + f, fibers, v + r * fibers + f, add);
+    for (; r < rows; r++) CeedDiagFibers(1, q, mask, weight + r * wr, ws, columns, u + f, fibers, v + r * fibers + f, add);
+  }
+#undef CeedDiagZero
+#else
+  for (CeedInt r = 0; r < rows; r++) {
+    CeedScalar       *dst                                      = v + r * fibers;
+    const CeedScalar *w                                        = weight + r * wr;
+    CeedPragmaSIMD for (CeedInt f = 0; f < fibers; f++) dst[f] = (add ? dst[f] : 0) + w[0] * u[f];
+    for (CeedInt k = 1; k < q; k++) {
+      const CeedScalar  wk  = w[k * ws];
+      const CeedScalar *src = u + k * fibers;
+      CeedPragmaSIMD for (CeedInt f = 0; f < fibers; f++) dst[f] += wk * src[f];
+    }
+  }
+#endif
+}
+
+// Limit loop cloning and keep scalar loop invariants in registers.
+#if defined(__ARM_FEATURE_SVE) && defined(__clang__)
+__attribute__((minsize))
+#endif
+static __attribute__((noinline)) void CeedDiagAxis(const CeedDiagPlan *plan, CeedInt axis, CeedInt type, const CeedScalar *restrict u,
+                                                   CeedScalar *restrict v, bool add) {
+  const CeedInt a = plan->a[axis], c = plan->c[axis], p = plan->p, q = plan->q;
+  const CeedScalar *restrict h = plan->h[type];
+
+  if (c == 1) {
+    CeedDiagPanel(a, q, p, u, 1, false, h, v, add);
+  } else {
+    for (CeedInt i = 0; i < a; i++) CeedDiagPanel(p, q, c, h, p, true, u + (CeedSize)i * q * c, v + (CeedSize)i * p * c, add);
+  }
+}
+
+typedef struct {
+  CeedInt           stride;
+  const CeedScalar *src;
+  CeedScalar       *packed;
+} CeedDiagInput;
+
+static inline const CeedScalar *CeedDiagRead(const CeedDiagPlan *plan, const CeedDiagPair *pair, const CeedDiagInput *in) {
+  const CeedSize *offsets = plan->offsets + pair->start;
+  if (in->stride == 1) {
+    if (pair->count == 1) return in->src + offsets[0];
+    return CeedDiagGatherUnit(in->src, offsets, pair->count, plan->qpts, in->packed);
+  }
+  return CeedDiagGatherStrided(in->src, offsets, pair->count, plan->qpts, in->stride, in->packed);
+}
+
+static void CeedDiagShared(const CeedDiagPlan *plan, const CeedDiagInput *in, CeedScalar *out) {
+  const CeedInt last = plan->dim - 1;
+  for (CeedInt g = 0; g < 3; g++) {
+    const CeedInt count = plan->counts[g];
+    if (!count) continue;
+    const CeedScalar *u = NULL;
+    for (CeedInt s = 0; s < count; s++) {
+      const CeedDiagPair *pair = &plan->pair[plan->group[g][s]];
+      CeedScalar         *v    = plan->work;
+      u                        = CeedDiagRead(plan, pair, in);
+      for (CeedInt d = 0; d < last; d++, v += plan->volume) {
+        // Keep the last inner result live across slots. In 1D every
+        // group has one slot, and the outer axis consumes the gather directly.
+        CeedDiagAxis(plan, d, pair->axis[d], u, v, s > 0 && d + 1 == last);
+        u = v;
+      }
+    }
+    CeedDiagAxis(plan, last, g, u, out, true);
+  }
+}
+
+// Precompute the diagonal factors for mixed slots. All fields/components reuse
+// these weights; the node loop then reads each weight and coefficient once.
+static void CeedDiagWeights(CeedDiagPlan *plan, const CeedScalar *interp) {
+  // Collocated interpolation diagonals are close to one, so these products cannot lose range.
+  if (plan->node_scale) {
+    plan->node_scale[0] = 1;
+    for (CeedInt d = 0; d < plan->dim; d++) {
+      CeedInt stride = plan->c[d];
+      for (CeedInt j = plan->p - 1; j >= 0; j--) {
+        const CeedScalar b = interp[(CeedSize)j * plan->p + j], b2 = b * b;
+        for (CeedInt k = 0; k < stride; k++) plan->node_scale[(CeedSize)j * stride + k] = b2 * plan->node_scale[k];
+      }
+    }
+  }
+  for (CeedInt s = 0; s < plan->pairs; s++) {
+    CeedDiagPair *pair = &plan->pair[s];
+    if (pair->first == pair->second) continue;
+    const CeedInt high = pair->second, low = pair->first, p = plan->p;
+    const CeedInt inner   = low >= 0 ? plan->c[low] : plan->c[high];
+    const CeedInt middle  = low >= 0 ? plan->c[high] / (plan->c[low] * p) : 1;
+    const CeedInt width   = low >= 0 ? p : 1;
+    CeedScalar   *weights = plan->weights + (CeedSize)s * plan->nodes;
+    const CeedInt row = width * inner, plane = middle * row, period = p * plane;
+    for (CeedInt h = 0; h < p; h++) {
+      CeedScalar      *line = weights + (CeedSize)h * plane;
+      const CeedScalar w    = plan->diag_d[h];
+      if (inner == 1 && low >= 0) {
+        for (CeedInt l = 0; l < p; l++) line[l] = w * plan->diag_d[l];
+      } else {
+        for (CeedInt l = 0; l < width; l++) {
+          const CeedScalar factor = low >= 0 ? w * plan->diag_d[l] : w;
+          for (CeedInt j = 0; j < inner; j++) line[(CeedSize)l * inner + j] = factor;
+        }
+      }
+      for (CeedInt m = 1; m < middle; m++) memcpy(line + (CeedSize)m * row, line, row * sizeof(*line));
+    }
+    for (CeedInt a = 1; a < plan->a[high]; a++) memcpy(weights + (CeedSize)a * period, weights, period * sizeof(*weights));
+  }
+}
+
+static void CeedDiagCollocated(const CeedDiagPlan *plan, const CeedDiagInput *in, CeedScalar *restrict out) {
+  for (CeedInt s = 0; s < plan->pairs; s++) {
+    const CeedDiagPair *pair    = &plan->pair[s];
+    const CeedScalar   *weights = plan->weights + (CeedSize)s * plan->nodes;
+    if (pair->fused_slices) {
+      const CeedSize   *offsets = plan->offsets + pair->start;
+      const CeedScalar *a = in->src + offsets[0], *b = in->src + offsets[1];
+      for (CeedInt n = 0; n < plan->nodes; n++) out[n] += weights[n] * (a[n] + b[n]);
+      continue;
+    }
+    const CeedScalar *u = CeedDiagRead(plan, pair, in);
+    if (pair->first != pair->second) {
+      for (CeedInt n = 0; n < plan->nodes; n++) out[n] += weights[n] * u[n];
+    } else if (pair->first >= 0) {
+      CeedDiagAxis(plan, pair->first, 2, u, out, true);
+    } else {
+      for (CeedInt n = 0; n < plan->nodes; n++) out[n] += u[n];
+    }
+  }
+  if (plan->node_scale) {
+    for (CeedInt n = 0; n < plan->nodes; n++) out[n] *= plan->node_scale[n];
+  }
+}
+
+// The vector kernels use ordinary rounding. Other environments retain the dense evaluation order.
+static int CeedDiagRangeExceptions(void) {
+#if defined(FE_TONEAREST) && defined(FE_OVERFLOW) && defined(FE_UNDERFLOW) && defined(FE_INVALID) && !defined(__FAST_MATH__)
+  return fegetround() == FE_TONEAREST ? FE_OVERFLOW | FE_UNDERFLOW | FE_INVALID : 0;
+#else
+  return 0;
+#endif
+}
+
+static int CeedDiagTensor(CeedOperator op, CeedBasis basis, CeedInt ne, CeedInt nc, bool point_block, CeedInt ni, const CeedEvalMode mi[],
+                          const CeedSize oi[], CeedInt no, const CeedEvalMode mo[], const CeedSize oo[], CeedSize outputs, const CeedInt layout[3],
+                          const CeedScalar *assembled, CeedScalar *diag, bool *used) {
+#if defined(__clang__) && !defined(__FAST_MATH__)
+#pragma STDC FENV_ACCESS ON
+#endif
+  Ceed              ceed = CeedOperatorReturnCeed(op);
+  CeedDiagPlan      plan = {0};
+  bool              enabled, tensor;
+  const CeedScalar *interp, *grad;
+  CeedScalar       *storage = NULL;
+  int               ierr;
+  *used = false;
+  CeedCall(CeedGetOptTensorDiag(ceed, &enabled));
+  if (!enabled || !ni || !no || basis == CEED_BASIS_NONE || !CeedDiagSupportedModes(ni, mi) || !CeedDiagSupportedModes(no, mo))
+    return CEED_ERROR_SUCCESS;
+  CeedCall(CeedBasisIsTensor(basis, &tensor));
+  CeedCall(CeedBasisGetDimension(basis, &plan.dim));
+  if (!tensor || plan.dim < 1 || plan.dim > 3) return CEED_ERROR_SUCCESS;
+  const int range_exceptions = CeedDiagRangeExceptions();
+  if (!range_exceptions) return CEED_ERROR_SUCCESS;
+  CeedCall(CeedBasisGetNumNodes1D(basis, &plan.p));
+  CeedCall(CeedBasisGetNumQuadraturePoints1D(basis, &plan.q));
+  CeedCall(CeedBasisGetNumNodes(basis, &plan.nodes));
+  CeedCall(CeedBasisGetNumQuadraturePoints(basis, &plan.qpts));
+  CeedCall(CeedBasisGetInterp1D(basis, &interp));
+  CeedCall(CeedBasisGetGrad1D(basis, &grad));
+  bool collocated, unit = true;
+  CeedCall(CeedBasisIsCollocated(basis, &collocated));
+  // The public flag admits nearly identity user tables. Preserve their off-diagonal coefficients.
+  if (collocated) {
+    for (CeedInt i = 0; i < plan.p; i++) {
+      unit = unit && interp[(CeedSize)i * plan.p + i] == 1;
+      for (CeedInt j = 0; j < plan.p; j++) {
+        if (i != j && interp[(CeedSize)i * plan.p + j] != 0) collocated = false;
+      }
+    }
+  }
+  for (CeedInt d = 0, outer = plan.qpts / plan.q, inner = 1; d < plan.dim; d++) {
+    plan.a[d] = outer;
+    plan.c[d] = inner;
+    outer /= plan.q;
+    inner *= plan.p;
+  }
+  const CeedSize limit    = PTRDIFF_MAX / (CeedSize)sizeof(CeedScalar);
+  const CeedSize matrices = collocated ? 1 : 3;
+  // Each intermediate P^d Q^(dim-d) fits in max(nodes, qpts).
+  plan.volume = CeedIntMax(plan.nodes, plan.qpts);
+  CeedCheck(plan.p <= limit / plan.q / matrices && ni <= PTRDIFF_MAX / (CeedSize)sizeof(CeedSize) / no, ceed, CEED_ERROR_DIMENSION,
+            "Tensor diagonal tables exceed addressable memory");
+  const CeedSize matrix    = (CeedSize)plan.p * plan.q;
+  CeedSize       size      = matrices * matrix;
+  const CeedSize workspace = collocated ? 1 : plan.dim;
+  CeedCheck(plan.volume <= (limit - size) / workspace, ceed, CEED_ERROR_DIMENSION, "Tensor diagonal workspace exceeds addressable memory");
+  size += workspace * plan.volume;
+  ierr = CeedMalloc((CeedSize)ni * no, &plan.offsets);
+  if (ierr) return ierr;
+  CeedDiagBuildPairs(&plan, ni, mi, oi, no, mo, oo, outputs, layout[1]);
+  if (collocated) {
+    const CeedInt tables = plan.pairs + !unit;
+    if (plan.p > limit - size || plan.nodes > (limit - size - plan.p) / tables) {
+      ierr = CeedError(ceed, CEED_ERROR_DIMENSION, "Tensor diagonal weights exceed addressable memory");
+      goto cleanup;
+    }
+    size += plan.p + (CeedSize)tables * plan.nodes;
+  }
+  ierr = CeedMalloc(size, &storage);
+  if (ierr) goto cleanup;
+
+  // Reassociation can overflow before weighting a slice, or underflow when squaring a basis entry.
+  // Test the whole tentative basis before restriction scatter, preserving the caller's rounding and traps.
+  fenv_t env;
+  if (feholdexcept(&env)) goto cleanup;
+  plan.work = storage + matrices * matrix;
+  if (!collocated) {
+    for (CeedInt t = 0; t < 3; t++) plan.h[t] = storage + t * matrix;
+#if defined(__ARM_FEATURE_SVE)
+    for (CeedSize n = 0; n < matrix; n += CeedDiagWidth()) {
+      const svbool_t    mask = CeedDiagMask((uint64_t)n, (uint64_t)matrix);
+      const CeedDiagVec i = svld1(mask, interp + n), g = svld1(mask, grad + n);
+      svst1(mask, plan.h[0] + n, svmul_x(mask, i, i));
+      svst1(mask, plan.h[1] + n, svmul_x(mask, i, g));
+      svst1(mask, plan.h[2] + n, svmul_x(mask, g, g));
+    }
+#undef CeedDiagWidth
+#undef CeedDiagMask
+#else
+    for (CeedSize n = 0; n < matrix; n++) {
+      plan.h[0][n] = interp[n] * interp[n];
+      plan.h[1][n] = interp[n] * grad[n];
+      plan.h[2][n] = grad[n] * grad[n];
+    }
+#endif
+  } else {
+    plan.h[2]    = storage;
+    plan.diag_d  = plan.work + plan.volume;
+    plan.weights = plan.diag_d + plan.p;
+    if (!unit) plan.node_scale = plan.weights + (CeedSize)plan.pairs * plan.nodes;
+    for (CeedInt i = 0; i < plan.p; i++) {
+      const CeedScalar inv = 1 / interp[(CeedSize)i * plan.p + i];
+      plan.diag_d[i]       = grad[(CeedSize)i * plan.p + i] * inv;
+      for (CeedInt j = 0; j < plan.q; j++) {
+        const CeedScalar d                  = grad[(CeedSize)j * plan.p + i] * inv;
+        plan.h[2][(CeedSize)j * plan.p + i] = d * d;
+      }
+    }
+    CeedDiagWeights(&plan, interp);
+  }
+  const CeedInt blocks = point_block ? nc : 1;
+  for (CeedInt s = 0; s < plan.pairs; s++) {
+    plan.pair[s].fused_slices       = layout[0] == 1 && plan.pair[s].count == 2 && plan.pair[s].first != plan.pair[s].second;
+    CeedInt g                       = plan.pair[s].axis[plan.dim - 1];
+    plan.group[g][plan.counts[g]++] = s;
+  }
+  void (*assemble)(const CeedDiagPlan *, const CeedDiagInput *, CeedScalar *) = collocated ? CeedDiagCollocated : CeedDiagShared;
+  CeedDiagInput input = {.stride = layout[0], .packed = collocated ? plan.work : plan.work + (plan.dim - 1) * plan.volume};
+  for (CeedInt e = 0; e < ne; e++) {
+    for (CeedInt co = 0; co < nc; co++) {
+      for (CeedInt b = 0; b < blocks; b++) {
+        CeedInt ci      = point_block ? b : co;
+        input.src       = assembled + (CeedSize)e * layout[2] + (ci * outputs + co) * layout[1];
+        CeedScalar *dst = diag + (((CeedSize)e * nc + co) * blocks + b) * plan.nodes;
+        assemble(&plan, &input, dst);
+      }
+    }
+  }
+  if (fetestexcept(range_exceptions)) {
+    // The dense loop accumulates into this basis's private element vector.
+    if (ne) memset(diag, 0, (CeedSize)ne * nc * blocks * plan.nodes * sizeof(*diag));
+    ierr = fesetenv(&env);
+  } else {
+    *used = true;
+    ierr  = feupdateenv(&env);
+  }
+  if (ierr) ierr = CeedError(ceed, CEED_ERROR_MAJOR, "Cannot restore the floating-point environment after diagonal assembly");
+cleanup:
+  CeedCall(CeedFree(&storage));
+  CeedCall(CeedFree(&plan.offsets));
+  return ierr;
+}
+
 /**
   @brief Core logic for assembling operator diagonal or point block diagonal
 
@@ -245,6 +689,8 @@ static inline int CeedOperatorLinearAssembleAddDiagonalSingle_Mesh(CeedOperator 
                                                 &num_output_components));
   CeedCall(CeedOperatorAssemblyDataGetBases(data, NULL, &active_bases_in, NULL, NULL, &active_bases_out, NULL));
   CeedCall(CeedOperatorAssemblyDataGetElemRestrictions(data, NULL, &active_elem_rstrs_in, NULL, &active_elem_rstrs_out));
+
+  int ierr = CEED_ERROR_SUCCESS;
 
   // Loop over all active bases (find matching input/output pairs)
   for (CeedInt b = 0; b < CeedIntMin(num_active_bases_in, num_active_bases_out); b++) {
@@ -300,6 +746,12 @@ static inline int CeedOperatorLinearAssembleAddDiagonalSingle_Mesh(CeedOperator 
       CeedCall(CeedBasisGetNumQuadraturePoints(active_bases_in[b_in], &num_qpts));
     }
 
+    bool used_tensor;
+    ierr = CeedDiagTensor(op, active_bases_in[b_in], num_elem, num_comp, is_point_block, num_eval_modes_in[b_in], eval_modes_in[b_in],
+                          eval_mode_offsets_in[b_in], num_eval_modes_out[b_out], eval_modes_out[b_out], eval_mode_offsets_out[b_out],
+                          num_output_components, layout_qf, assembled_qf_array, elem_diag_array, &used_tensor);
+    if (ierr || used_tensor) goto restore_element;
+
     // Construct identity matrix for basis if required
     for (CeedInt i = 0; i < num_eval_modes_in[b_in]; i++) {
       has_eval_none = has_eval_none || (eval_modes_in[b_in][i] == CEED_EVAL_NONE);
@@ -327,7 +779,7 @@ static inline int CeedOperatorLinearAssembleAddDiagonalSingle_Mesh(CeedOperator 
         CeedCall(CeedOperatorGetBasisPointer(active_bases_out[b_out], eval_modes_out[b_out][e_out], identity, &B_t));
         CeedCall(CeedBasisGetNumQuadratureComponents(active_bases_out[b_out], eval_modes_out[b_out][e_out], &q_comp_out));
         if (q_comp_out > 1) {
-          if (e_out == 0 || eval_modes_out[b_out][e_out] != eval_mode_out_prev) {
+          if (e_out == 0 || eval_modes_out[b_out][e_out] != eval_mode_out_prev || d_out == q_comp_out - 1) {
             d_out = 0;
           } else {
             B_t = &B_t[(++d_out) * num_qpts * num_nodes];
@@ -341,7 +793,7 @@ static inline int CeedOperatorLinearAssembleAddDiagonalSingle_Mesh(CeedOperator 
           CeedCall(CeedOperatorGetBasisPointer(active_bases_in[b_in], eval_modes_in[b_in][e_in], identity, &B));
           CeedCall(CeedBasisGetNumQuadratureComponents(active_bases_in[b_in], eval_modes_in[b_in][e_in], &q_comp_in));
           if (q_comp_in > 1) {
-            if (e_in == 0 || eval_modes_in[b_in][e_in] != eval_mode_in_prev) {
+            if (e_in == 0 || eval_modes_in[b_in][e_in] != eval_mode_in_prev || d_in == q_comp_in - 1) {
               d_in = 0;
             } else {
               B = &B[(++d_in) * num_qpts * num_nodes];
@@ -380,19 +832,21 @@ static inline int CeedOperatorLinearAssembleAddDiagonalSingle_Mesh(CeedOperator 
         }
       }
     }
+  restore_element:
     CeedCall(CeedVectorRestoreArray(elem_diag, &elem_diag_array));
 
     // Assemble local operator diagonal
-    CeedCall(CeedElemRestrictionApply(diag_elem_rstr, CEED_TRANSPOSE, elem_diag, assembled, request));
+    if (!ierr) CeedCall(CeedElemRestrictionApply(diag_elem_rstr, CEED_TRANSPOSE, elem_diag, assembled, request));
 
     // Cleanup
     CeedCall(CeedElemRestrictionDestroy(&diag_elem_rstr));
     CeedCall(CeedVectorDestroy(&elem_diag));
     CeedCall(CeedFree(&identity));
+    if (ierr) break;
   }
   CeedCall(CeedVectorRestoreArrayRead(assembled_qf, &assembled_qf_array));
   CeedCall(CeedVectorDestroy(&assembled_qf));
-  return CEED_ERROR_SUCCESS;
+  return ierr;
 }
 
 /**
@@ -413,8 +867,7 @@ static inline int CeedOperatorLinearAssembleAddDiagonalSingle(CeedOperator op, C
 
   CeedCall(CeedOperatorIsAtPoints(op, &is_at_points));
   CeedCheck(!is_at_points, CeedOperatorReturnCeed(op), CEED_ERROR_UNSUPPORTED, "AtPoints operator not supported");
-  CeedCall(CeedOperatorLinearAssembleAddDiagonalSingle_Mesh(op, request, is_point_block, assembled));
-  return CEED_ERROR_SUCCESS;
+  return CeedOperatorLinearAssembleAddDiagonalSingle_Mesh(op, request, is_point_block, assembled);
 }
 
 /**
@@ -436,12 +889,11 @@ static inline int CeedOperatorLinearAssembleAddDiagonalComposite(CeedOperator op
 
   CeedCall(CeedOperatorCompositeGetNumSub(op, &num_sub));
   CeedCall(CeedOperatorCompositeGetSubList(op, &suboperators));
+  // Add each sub-operator diagonal
   for (CeedInt i = 0; i < num_sub; i++) {
-    if (is_point_block) {
-      CeedCall(CeedOperatorLinearAssembleAddPointBlockDiagonal(suboperators[i], assembled, request));
-    } else {
-      CeedCall(CeedOperatorLinearAssembleAddDiagonal(suboperators[i], assembled, request));
-    }
+    int ierr = is_point_block ? CeedOperatorLinearAssembleAddPointBlockDiagonal(suboperators[i], assembled, request)
+                              : CeedOperatorLinearAssembleAddDiagonal(suboperators[i], assembled, request);
+    if (ierr) return ierr;
   }
   return CEED_ERROR_SUCCESS;
 }
@@ -2671,23 +3123,18 @@ int CeedOperatorLinearAssembleDiagonal(CeedOperator op, CeedVector assembled, Ce
   } else if (is_composite) {
     // Default to summing contributions of suboperators
     CeedCall(CeedVectorSetValue(assembled, 0.0));
-    CeedCall(CeedOperatorLinearAssembleAddDiagonalComposite(op, request, false, assembled));
-    return CEED_ERROR_SUCCESS;
+    return CeedOperatorLinearAssembleAddDiagonalComposite(op, request, false, assembled);
   } else {
     // Operator fallback
     CeedOperator op_fallback;
 
     CeedDebug(CeedOperatorReturnCeed(op), "\nFalling back for CeedOperatorLinearAssembleDiagonal\n");
     CeedCall(CeedOperatorGetFallback(op, &op_fallback));
-    if (op_fallback) {
-      CeedCall(CeedOperatorLinearAssembleDiagonal(op_fallback, assembled, request));
-      return CEED_ERROR_SUCCESS;
-    }
+    if (op_fallback) return CeedOperatorLinearAssembleDiagonal(op_fallback, assembled, request);
   }
   // Default interface implementation
   CeedCall(CeedVectorSetValue(assembled, 0.0));
-  CeedCall(CeedOperatorLinearAssembleAddDiagonal(op, assembled, request));
-  return CEED_ERROR_SUCCESS;
+  return CeedOperatorLinearAssembleAddDiagonal(op, assembled, request);
 }
 
 /**
@@ -2731,22 +3178,17 @@ int CeedOperatorLinearAssembleAddDiagonal(CeedOperator op, CeedVector assembled,
     return CEED_ERROR_SUCCESS;
   } else if (is_composite) {
     // Default to summing contributions of suboperators
-    CeedCall(CeedOperatorLinearAssembleAddDiagonalComposite(op, request, false, assembled));
-    return CEED_ERROR_SUCCESS;
+    return CeedOperatorLinearAssembleAddDiagonalComposite(op, request, false, assembled);
   } else {
     // Operator fallback
     CeedOperator op_fallback;
 
     CeedDebug(CeedOperatorReturnCeed(op), "\nFalling back for CeedOperatorLinearAssembleAddDiagonal\n");
     CeedCall(CeedOperatorGetFallback(op, &op_fallback));
-    if (op_fallback) {
-      CeedCall(CeedOperatorLinearAssembleAddDiagonal(op_fallback, assembled, request));
-      return CEED_ERROR_SUCCESS;
-    }
+    if (op_fallback) return CeedOperatorLinearAssembleAddDiagonal(op_fallback, assembled, request);
   }
   // Default interface implementation
-  CeedCall(CeedOperatorLinearAssembleAddDiagonalSingle(op, request, false, assembled));
-  return CEED_ERROR_SUCCESS;
+  return CeedOperatorLinearAssembleAddDiagonalSingle(op, request, false, assembled);
 }
 
 /**
@@ -2897,23 +3339,18 @@ int CeedOperatorLinearAssemblePointBlockDiagonal(CeedOperator op, CeedVector ass
   } else if (op->LinearAssembleAddPointBlockDiagonal) {
     // Backend version with zeroing first
     CeedCall(CeedVectorSetValue(assembled, 0.0));
-    CeedCall(CeedOperatorLinearAssembleAddPointBlockDiagonal(op, assembled, request));
-    return CEED_ERROR_SUCCESS;
+    return CeedOperatorLinearAssembleAddPointBlockDiagonal(op, assembled, request);
   } else {
     // Operator fallback
     CeedOperator op_fallback;
 
     CeedDebug(CeedOperatorReturnCeed(op), "\nFalling back for CeedOperatorLinearAssemblePointBlockDiagonal\n");
     CeedCall(CeedOperatorGetFallback(op, &op_fallback));
-    if (op_fallback) {
-      CeedCall(CeedOperatorLinearAssemblePointBlockDiagonal(op_fallback, assembled, request));
-      return CEED_ERROR_SUCCESS;
-    }
+    if (op_fallback) return CeedOperatorLinearAssemblePointBlockDiagonal(op_fallback, assembled, request);
   }
   // Default interface implementation
   CeedCall(CeedVectorSetValue(assembled, 0.0));
-  CeedCall(CeedOperatorLinearAssembleAddPointBlockDiagonal(op, assembled, request));
-  return CEED_ERROR_SUCCESS;
+  return CeedOperatorLinearAssembleAddPointBlockDiagonal(op, assembled, request);
 }
 
 /**
@@ -2963,18 +3400,11 @@ int CeedOperatorLinearAssembleAddPointBlockDiagonal(CeedOperator op, CeedVector 
 
     CeedDebug(CeedOperatorReturnCeed(op), "\nFalling back for CeedOperatorLinearAssembleAddPointBlockDiagonal\n");
     CeedCall(CeedOperatorGetFallback(op, &op_fallback));
-    if (op_fallback) {
-      CeedCall(CeedOperatorLinearAssembleAddPointBlockDiagonal(op_fallback, assembled, request));
-      return CEED_ERROR_SUCCESS;
-    }
+    if (op_fallback) return CeedOperatorLinearAssembleAddPointBlockDiagonal(op_fallback, assembled, request);
   }
   // Default interface implementation
-  if (is_composite) {
-    CeedCall(CeedOperatorLinearAssembleAddDiagonalComposite(op, request, true, assembled));
-  } else {
-    CeedCall(CeedOperatorLinearAssembleAddDiagonalSingle(op, request, true, assembled));
-  }
-  return CEED_ERROR_SUCCESS;
+  if (is_composite) return CeedOperatorLinearAssembleAddDiagonalComposite(op, request, true, assembled);
+  return CeedOperatorLinearAssembleAddDiagonalSingle(op, request, true, assembled);
 }
 
 /**
