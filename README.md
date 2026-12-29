@@ -1,12 +1,46 @@
-# libCEED: Efficient Extensible Discretization
+# libCEED v1.0.0 Research Repository
 
-[![GitHub Actions][github-badge]][github-link]
-[![GitLab-CI][gitlab-badge]][gitlab-link]
-[![Code coverage][codecov-badge]][codecov-link]
 [![BSD-2-Clause][license-badge]][license-link]
-[![Documentation][doc-badge]][doc-link]
-[![JOSS paper][joss-badge]][joss-link]
-[![Binder][binder-badge]][binder-link]
+
+## Repository Overview
+
+This repository provides a standalone research distribution derived from upstream [CEED/libCEED](https://github.com/CEED/libCEED) `v1.0.0` (commit `8a374e8d5d8d33fd19ce69a93026384ec1046a86`).
+It preserves the upstream `BSD-2-Clause` license and attributions (see [LICENSE](LICENSE), [NOTICE](NOTICE), and [AUTHORS](AUTHORS)) and maintains a clean, linear commit history for reproducible evaluation.
+
+### Released Milestones
+
+| Tag | Scope |
+| --- | --- |
+| `upstream-v1.0.0` | Unmodified upstream `CEED/libCEED v1.0.0` source snapshot (`8a374e8d`). |
+| `baseline-v4` | Correctness fixes for collocated `CeedBasis` operations and PETSc `solids` examples, with regression tests. |
+| `clean-tensor` | Strong baseline adding parallel PETSc p-multigrid fixes and tensor-product diagonal / point-block diagonal assembly (`CEED_OPT_TENSOR_DIAG`). |
+
+Additional implementations and reproducibility documentation will be released incrementally on top of `clean-tensor`.
+
+### Quick Build and Verification
+
+Build the C library and run the core C test suite:
+
+```console
+$ make -j
+$ make test
+```
+
+With `PETSC_DIR` configured, run the additional regression tests added for the PETSc `solids` and `multigrid` examples:
+
+```console
+$ make -C examples/solids check-fe-qorder check-coarse-coo
+$ make -C examples/petsc check-pmg-transfer
+```
+
+### Licensing and Citation
+
+- **License**: All files remain under the upstream `BSD-2-Clause` license; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+- **Citation**: [CITATION.cff](CITATION.cff) currently retains the upstream `libCEED v1.0.0` citation metadata. Additional citation details will be updated upon publication.
+
+---
+
+> The sections below retain the original upstream libCEED v1.0.0 documentation for reference ([Upstream Documentation][doc-link] | [JOSS Paper][joss-link]).
 
 ## Summary and Purpose
 
@@ -514,17 +548,7 @@ The following copyright applies to each file in the CEED software suite, unless 
 
 See files LICENSE and NOTICE for details.
 
-[github-badge]: https://github.com/CEED/libCEED/workflows/C/Fortran/badge.svg
-[github-link]: https://github.com/CEED/libCEED/actions
-[gitlab-badge]: https://gitlab.com/libceed/libCEED/badges/main/pipeline.svg?key_text=GitLab-CI
-[gitlab-link]: https://gitlab.com/libceed/libCEED/-/pipelines?page=1&scope=all&ref=main
-[codecov-badge]: https://codecov.io/gh/CEED/libCEED/branch/main/graphs/badge.svg
-[codecov-link]: https://codecov.io/gh/CEED/libCEED/
 [license-badge]: https://img.shields.io/badge/License-BSD%202--Clause-orange.svg
 [license-link]: https://opensource.org/licenses/BSD-2-Clause
-[doc-badge]: https://readthedocs.org/projects/libceed/badge/?version=latest
-[doc-link]: https://libceed.org/en/latest/?badge=latest
-[joss-badge]: https://joss.theoj.org/papers/10.21105/joss.02945/status.svg
+[doc-link]: https://libceed.org/en/latest/
 [joss-link]: https://doi.org/10.21105/joss.02945
-[binder-badge]: http://mybinder.org/badge_logo.svg
-[binder-link]: https://mybinder.org/v2/gh/CEED/libCEED/main?urlpath=lab/tree/examples/python/tutorial-0-ceed.ipynb
